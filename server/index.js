@@ -84,8 +84,26 @@ const PER_IP_HOURLY = { '/v1/messages': 60, '/tts': 150, '/stt': 90 };
 const GLOBAL_DAILY = { '/v1/messages': 3000, '/tts': 8000, '/stt': 4000 };
 
 const ipHits = new Map(); // ip -> { route -> [timestamps] }
+// Counters live on disk too, so a crash or restart mid-day does not hand
+// out a fresh day's allowance. (A redeploy on Render wipes the disk; the
+// provider spend limits are the final wall for that case.)
+const COUNTS_FILE = path.join(CACHE_DIR, 'daily-counts.json');
 let globalDay = new Date().toDateString();
-const globalCounts = {};
+let globalCounts = {};
+try {
+  const saved = JSON.parse(fs.readFileSync(COUNTS_FILE, 'utf8'));
+  if (saved.day === globalDay) globalCounts = saved.counts || {};
+} catch {}
+let countsDirty = false;
+setInterval(() => {
+  if (!countsDirty) return;
+  countsDirty = false;
+  fs.writeFile(
+    COUNTS_FILE,
+    JSON.stringify({ day: globalDay, counts: globalCounts }),
+    () => {}
+  );
+}, 15_000).unref();
 
 setInterval(() => {
   // Sweep idle IPs so the map can't grow forever.
@@ -110,6 +128,7 @@ app.use((req, res, next) => {
     for (const k of Object.keys(globalCounts)) globalCounts[k] = 0;
   }
   globalCounts[route] = (globalCounts[route] || 0) + 1;
+  countsDirty = true;
   if (globalCounts[route] > GLOBAL_DAILY[route]) {
     return res.status(429).json({ error: 'resting for today — try tomorrow' });
   }
@@ -179,6 +198,19 @@ app.get('/media/:file', async (req, res) => {
 });
 
 // --- Claude chat (Anthropic-wire-compatible) --------------------------
+// The app token is public, so the request body is untrusted: whatever
+// model or length a caller asks for, the server picks the model and caps
+// the reply. CHAT_MODEL can be changed on Render without a code change.
+const CHAT_MODEL = process.env.CHAT_MODEL || 'claude-sonnet-5-5';
+const MAX_REPLY_TOKENS = 4096;
+
+function chatBody(body) {
+  const out = { ...body, model: CHAT_MODEL };
+  out.max_tokens = Math.min(Number(body.max_tokens) || MAX_REPLY_TOKENS, MAX_REPLY_TOKENS);
+  delete out.speed; // fast mode bills at 2x
+  return out;
+}
+
 app.post('/v1/messages', async (req, res) => {
   try {
     const upstream = await fetch('https://api.anthropic.com/v1/messages', {
@@ -189,7 +221,7 @@ app.post('/v1/messages', async (req, res) => {
         'anthropic-version':
           req.headers['anthropic-version'] || '2023-06-01',
       },
-      body: JSON.stringify(req.body),
+      body: JSON.stringify(chatBody(req.body)),
       // Stories take a while to write; a hung socket must not pin the
       // client forever.
       signal: AbortSignal.timeout(120_000),
