@@ -115,6 +115,9 @@ const JesusFace = forwardRef<JesusFaceHandle, Props>(function JesusFace(
     const scheduleBlink = () => {
       timer = setTimeout(() => {
         if (cancelled) return;
+        // A prior blink interrupted mid-close (modal open/close, app
+        // backgrounding) can leave the lids down — always start open.
+        blink.setValue(1);
         Animated.sequence([
           Animated.timing(blink, {
             toValue: 0.06,
@@ -126,13 +129,27 @@ const JesusFace = forwardRef<JesusFaceHandle, Props>(function JesusFace(
             duration: 110,
             useNativeDriver: true,
           }),
-        ]).start(() => scheduleBlink());
+        ]).start(({ finished }) => {
+          if (cancelled) return;
+          if (!finished) blink.setValue(1); // interrupted — snap the eyes open
+          scheduleBlink();
+        });
       }, 2200 + Math.random() * 3500);
     };
     scheduleBlink();
+    // Watchdog: if an interrupted animation ever strands the lids down
+    // with the chain dead, raise them. stopAnimation also fires the
+    // pending completion callback, which restarts the blink chain.
+    const watchdog = setInterval(() => {
+      if (cancelled) return;
+      blink.stopAnimation((v) => {
+        if (!cancelled && v < 0.5) blink.setValue(1);
+      });
+    }, 5000);
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      clearInterval(watchdog);
     };
   }, [blink]);
 

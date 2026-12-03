@@ -7,7 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { Animated, Easing, Image, Platform, StyleSheet, View } from 'react-native';
+import { Animated, AppState, Easing, Image, Platform, StyleSheet, View } from 'react-native';
 import Svg, {
   Circle,
   Defs,
@@ -108,10 +108,37 @@ const JesusPortrait = forwardRef<JesusFaceHandle, Props>(function JesusPortrait(
         duration: 900,
         useNativeDriver: true,
       }).start(() => {
+        // Force the final state even when the fade was interrupted —
+        // a stranded half-visible praying layer reads as "His eyes
+        // are stuck closed".
+        prayOpacity.setValue(0);
         prayPlayer.pause();
       });
     }
   }, [praying, prayOpacity, prayPlayer]);
+
+  // iOS pauses video players on backgrounding/interruptions and does
+  // not resume them. Whenever the app comes back, restart the living
+  // portrait (play() is a no-op when already playing) and make sure a
+  // finished prayer's eyes-closed layer is truly gone.
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') return;
+      try {
+        player.play();
+        if (praying) {
+          prayPlayer.play();
+        } else {
+          prayOpacity.stopAnimation();
+          prayOpacity.setValue(0);
+          prayPlayer.pause();
+        }
+      } catch {
+        // player released mid-transition — nothing to resume
+      }
+    });
+    return () => sub.remove();
+  }, [player, prayPlayer, praying, prayOpacity]);
 
   const gazeX = useRef(new Animated.Value(0)).current;
   const gazeY = useRef(new Animated.Value(0)).current;

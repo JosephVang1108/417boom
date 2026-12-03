@@ -150,9 +150,35 @@ Notifications.setNotificationHandler({
 
 export async function isDailyVerseEnabled(): Promise<boolean> {
   try {
-    return (await AsyncStorage.getItem(ENABLED_KEY)) === 'yes';
+    // Unset means ON: the morning verse is part of walking with Him,
+    // not an optional extra — users opt OUT in Settings, not in.
+    const v = await AsyncStorage.getItem(ENABLED_KEY);
+    return v !== 'no';
   } catch {
     return false;
+  }
+}
+
+/**
+ * First-run priming: when the user has never touched the notification
+ * switches, ask the system permission once and schedule the 8 AM and
+ * 7 PM notifications by default. A denial is written back as 'no' so
+ * the Settings switch tells the truth and the system prompt is never
+ * begged twice. No-op once the user has expressed any choice.
+ */
+export async function primeDefaultNotifications(): Promise<void> {
+  try {
+    const v = await AsyncStorage.getItem(ENABLED_KEY);
+    if (v !== null) return; // user already chose — respect it
+    const perm = await Notifications.requestPermissionsAsync();
+    if (!perm.granted) {
+      await AsyncStorage.setItem(ENABLED_KEY, 'no');
+      return;
+    }
+    await AsyncStorage.setItem(ENABLED_KEY, 'yes');
+    await refreshSchedule();
+  } catch {
+    // notifications unavailable — fail quietly
   }
 }
 

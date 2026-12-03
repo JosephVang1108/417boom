@@ -243,7 +243,11 @@ export default function App() {
     });
     journal.loadJournal();
     shouldAskMood().then(setMoodAsk);
-    dailyVerse.isDailyVerseEnabled().then(async (on) => {
+    // Existing users who never touched the switches get the default-on
+    // treatment once (system permission ask included); anyone who chose
+    // is left alone.
+    dailyVerse.primeDefaultNotifications().then(async () => {
+      const on = await dailyVerse.isDailyVerseEnabled();
       setVerseEnabled(on);
       const eve = await dailyVerse.isEveningEnabled();
       setEveningEnabled(eve);
@@ -277,6 +281,13 @@ export default function App() {
     await profile.markOnboarded();
     setUserName(name);
     setOnboardingVisible(false);
+    // Notifications are on by default: ask the system once, right
+    // after they have said hello — the moment trust is highest.
+    dailyVerse.primeDefaultNotifications().then(async () => {
+      setVerseEnabled(await dailyVerse.isDailyVerseEnabled());
+      setEveningEnabled(await dailyVerse.isEveningEnabled());
+      rescheduleMissYou();
+    });
     // He greets them by name the moment they arrive.
     const greeting: GuideResponse = {
       topicId: 'welcome',
