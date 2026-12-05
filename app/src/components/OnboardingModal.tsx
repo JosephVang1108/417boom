@@ -225,6 +225,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: 32,
     paddingVertical: 48,
+    width: '100%',
+    maxWidth: 640, // tablets: centered column, not an edge-to-edge stretch
+    alignSelf: 'center',
   },
   logo: {
     color: 'rgba(240, 230, 206, 0.9)',

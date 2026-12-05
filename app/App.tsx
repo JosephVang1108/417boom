@@ -22,6 +22,7 @@ import {
   Text,
   TextInput,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import { JesusFaceHandle } from './src/components/JesusFace';
 import BibleScreen from './src/components/BibleScreen';
@@ -68,6 +69,10 @@ interface Exchange {
 const { width: SCREEN_W, height: SCREEN_H } = Dimensions.get('window');
 
 export default function App() {
+  // Live window size: iPads rotate and split-screen after launch, so the
+  // module-load snapshot (SCREEN_W/H) goes stale there. The portrait and
+  // touch math follow the real window.
+  const { width: winW, height: winH } = useWindowDimensions();
   const faceRef = useRef<JesusFaceHandle>(null);
   const touchZone = useRef({ w: SCREEN_W, h: SCREEN_H * 0.5 });
   const scrollRef = useRef<ScrollView>(null);
@@ -576,8 +581,8 @@ export default function App() {
       <View style={StyleSheet.absoluteFill}>
         <JesusPortrait
           ref={faceRef}
-          width={SCREEN_W}
-          height={SCREEN_H}
+          width={winW}
+          height={winH}
           speaking={speaking}
           listening={listening}
           praying={praying}

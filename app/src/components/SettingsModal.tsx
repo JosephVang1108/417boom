@@ -303,6 +303,11 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.14)',
     maxHeight: '85%',
+    // Tablets: a centered sheet instead of an edge-to-edge stretch.
+    // Phones are narrower than the cap, so nothing changes there.
+    width: '100%',
+    maxWidth: 640,
+    alignSelf: 'center',
   },
   title: {
     color: '#F0E6CE',

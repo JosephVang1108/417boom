@@ -266,6 +266,8 @@ const styles = StyleSheet.create({
   },
   card: {
     width: '100%',
+    maxWidth: 640, // tablets: keep the reading column book-width
+    alignSelf: 'center',
     paddingHorizontal: 34,
     alignItems: 'center',
   },
