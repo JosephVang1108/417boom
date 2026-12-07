@@ -61,6 +61,11 @@ const app = express();
 app.use((req, res, next) => {
   // Recorded media is public content (no user data, no AI spend).
   if (req.path === '/health' || req.path.startsWith('/media/')) return next();
+  // Private usage counters: their own key, because APP_TOKEN ships in the app.
+  if (req.path === '/stats') {
+    if (STATS_KEY && req.query.key === STATS_KEY) return next();
+    return res.status(404).json({ error: 'not found' });
+  }
   const token = req.headers['x-api-key'] || req.query.token;
   if (token !== APP_TOKEN) {
     return res.status(401).json({ error: 'invalid app token' });
@@ -147,6 +152,130 @@ app.use((req, res, next) => {
   next();
 });
 
+// --- usage counters ---------------------------------------------------
+// What people actually use, per day, so the bill can be read in one call.
+// Kept on disk (last 60 days). A redeploy wipes the disk unless a Render
+// disk is attached, so this is a running tally, not an accounting ledger.
+const STATS_KEY = process.env.STATS_KEY || '';
+const USAGE_FILE = path.join(CACHE_DIR, 'usage.json');
+const SALT = crypto.randomBytes(16).toString('hex'); // device ids never stored raw
+let usage = {};
+try {
+  usage = JSON.parse(fs.readFileSync(USAGE_FILE, 'utf8')) || {};
+} catch {}
+let usageDirty = false;
+const seenToday = new Set();
+let seenDay = '';
+function dayRec(req) {
+  const day = new Date().toISOString().slice(0, 10);
+  if (!usage[day]) {
+    usage[day] = {
+      users: 0,
+      chat: { requests: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+      tts: { requests: 0, cache_hits: 0, chars: 0 },
+      stt: { requests: 0, bytes: 0 },
+    };
+    const days = Object.keys(usage).sort();
+    while (days.length > 60) delete usage[days.shift()];
+  }
+  if (seenDay !== day) {
+    seenDay = day;
+    seenToday.clear();
+  }
+  if (req) {
+    const id = crypto.createHash('sha256').update(SALT + (req.ip || '')).digest('hex');
+    if (!seenToday.has(id)) {
+      seenToday.add(id);
+      usage[day].users++;
+    }
+  }
+  usageDirty = true;
+  return usage[day];
+}
+setInterval(() => {
+  if (!usageDirty) return;
+  usageDirty = false;
+  fs.writeFile(USAGE_FILE, JSON.stringify(usage), () => {});
+}, 15_000).unref();
+
+// Pull token usage out of an Anthropic reply, plain JSON or SSE stream.
+function addChatUsage(rec, text) {
+  const add = (u) => {
+    if (!u) return;
+    rec.chat.input_tokens += u.input_tokens || 0;
+    rec.chat.output_tokens += u.output_tokens || 0;
+    rec.chat.cache_read_tokens += u.cache_read_input_tokens || 0;
+    rec.chat.cache_write_tokens += u.cache_creation_input_tokens || 0;
+  };
+  try {
+    add(JSON.parse(text).usage);
+    return;
+  } catch {}
+  let outTokens = 0;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.startsWith('data:')) continue;
+    try {
+      const ev = JSON.parse(line.slice(5));
+      if (ev.type === 'message_start') add({ ...ev.message?.usage, output_tokens: 0 });
+      if (ev.type === 'message_delta') outTokens = ev.usage?.output_tokens || outTokens;
+    } catch {}
+  }
+  rec.chat.output_tokens += outTokens;
+}
+
+// Prices in US dollars. Claude Sonnet 5.5: $2 in / $10 out per million,
+// cache reads $0.10. ElevenLabs depends on the plan, so it is a setting.
+const PRICE = {
+  in: Number(process.env.PRICE_IN_PER_M || 2),
+  out: Number(process.env.PRICE_OUT_PER_M || 10),
+  cacheRead: Number(process.env.PRICE_CACHE_READ_PER_M || 0.1),
+  cacheWrite: Number(process.env.PRICE_CACHE_WRITE_PER_M || 2.5),
+  ttsPer1k: Number(process.env.TTS_PER_1K_CHARS || 0.11),
+  sttPerHour: Number(process.env.STT_PER_HOUR || 0.4),
+  renderMonthly: Number(process.env.RENDER_MONTHLY || 7),
+};
+function costOf(d) {
+  const chat =
+    (d.chat.input_tokens * PRICE.in +
+      d.chat.output_tokens * PRICE.out +
+      d.chat.cache_read_tokens * PRICE.cacheRead +
+      d.chat.cache_write_tokens * PRICE.cacheWrite) /
+    1e6;
+  const tts = (d.tts.chars / 1000) * PRICE.ttsPer1k;
+  // Voice notes arrive as ~64 kbps AAC, about 8 KB a second.
+  const stt = (d.stt.bytes / 8000 / 3600) * PRICE.sttPerHour;
+  const r = (n) => Math.round(n * 100) / 100;
+  return { chat: r(chat), voice: r(tts), listening: r(stt), total: r(chat + tts + stt) };
+}
+
+app.get('/stats', (_req, res) => {
+  const days = Object.keys(usage).sort().reverse();
+  const sum = (list) => {
+    const t = {
+      users_summed: 0,
+      chat: { requests: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+      tts: { requests: 0, cache_hits: 0, chars: 0 },
+      stt: { requests: 0, bytes: 0 },
+    };
+    for (const k of list) {
+      const d = usage[k];
+      t.users_summed += d.users;
+      for (const g of ['chat', 'tts', 'stt'])
+        for (const f of Object.keys(t[g])) t[g][f] += d[g][f] || 0;
+    }
+    return { ...t, cost_usd: costOf(t) };
+  };
+  res.json({
+    counting_since: days[days.length - 1] || null,
+    today: days[0] ? { day: days[0], ...usage[days[0]], cost_usd: costOf(usage[days[0]]) } : null,
+    last_7_days: sum(days.slice(0, 7)),
+    last_30_days: sum(days.slice(0, 30)),
+    render_monthly_usd: PRICE.renderMonthly,
+    prices: PRICE,
+    by_day: days.map((k) => ({ day: k, ...usage[k], cost_usd: costOf(usage[k]) })),
+  });
+});
+
 // Only /stt carries real payload (base64 voice recordings); everything
 // else is small JSON.
 app.use('/stt', express.json({ limit: '25mb' }));
@@ -227,6 +356,11 @@ app.post('/v1/messages', async (req, res) => {
       signal: AbortSignal.timeout(120_000),
     });
     const text = await upstream.text();
+    try {
+      const rec = dayRec(req);
+      rec.chat.requests++;
+      if (upstream.ok) addChatUsage(rec, text);
+    } catch {}
     res
       .status(upstream.status)
       .type(upstream.headers.get('content-type') || 'application/json')
@@ -331,7 +465,10 @@ app.get('/tts', async (req, res) => {
             .digest('hex') + '.mp3'
         )
       : null;
+    const rec = dayRec(req);
+    rec.tts.requests++;
     if (cacheFile && fs.existsSync(cacheFile)) {
+      rec.tts.cache_hits++;
       res.status(200).type('audio/mpeg');
       const cached = fs.createReadStream(cacheFile);
       cached.on('error', () => res.destroy()); // deleted between check and open
@@ -369,6 +506,11 @@ app.get('/tts', async (req, res) => {
     // Which voice/model actually spoke — the fallback chain is silent by
     // design for the app, but the video render pipeline must be able to
     // detect a fallback take and re-request rather than ship it.
+    // ElevenLabs bills the characters actually sent to the model.
+    rec.tts.chars +=
+      usedModel === 'eleven_v3'
+        ? text.length
+        : text.replace(/\[[^\]]*\]/g, ' ').replace(/\s{2,}/g, ' ').trim().length;
     res.set('x-jireh-voice', usedVoice);
     res.set('x-jireh-model', usedModel);
     res.status(200).type('audio/mpeg');
@@ -423,6 +565,11 @@ app.post('/stt', async (req, res) => {
       return res.status(400).json({ error: 'audioBase64 required' });
     }
     const bytes = Buffer.from(audioBase64, 'base64');
+    try {
+      const rec = dayRec(req);
+      rec.stt.requests++;
+      rec.stt.bytes += bytes.length;
+    } catch {}
     const form = new FormData();
     form.append('file', new Blob([bytes], { type: mimeType }), 'speech.m4a');
     form.append('model_id', 'scribe_v1');
